@@ -30,6 +30,19 @@
   <span class="muted" id="since"></span>
 </div>
 
+<!-- Порт сервера: его можно сменить прямо здесь, не трогая файлы
+     настроек. Соседний порт (на 1 меньше) сервер тоже занимает —
+     туда он перенаправляет старые ссылки. -->
+<div class="port-row">
+  <label class="field port-field">
+    <span>Порт сервера</span>
+    <input type="number" id="portIn" min="2" max="65535" step="1" autocomplete="off">
+  </label>
+  <button class="btn" id="btnPort">Сменить порт</button>
+  <span class="hint port-hint">Другие подключаются на этот порт<br>(соседний на 1 меньше — для старых ссылок)</span>
+</div>
+<p class="err" id="portErr" hidden></p>
+
 <pre class="log" id="logBox"></pre>
 
 <!-- Обновление: появляется, когда новая версия уже скачана. Сервер сам

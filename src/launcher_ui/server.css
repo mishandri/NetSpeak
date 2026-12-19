@@ -29,7 +29,14 @@
 .dot.is-wait { background: #d9b53a; }
 .muted { color: var(--muted); font-weight: 400; font-size: 12.5px; }
 
-.server-body .log { min-height: 120px; }
+.server-body .log { min-height: 100px; }
+
+/* Порт сервера: поле, кнопка и подсказка в одну строку — окно не растёт */
+.port-row { display: flex; align-items: flex-end; gap: 10px; }
+.port-field { width: 118px; flex: none; }
+.port-field input { width: 100%; }
+.port-row .btn { flex: none; }
+.port-hint { flex: 1; min-width: 0; line-height: 1.35; padding-bottom: 8px; }
 
 /* Готовое обновление: тихо заметно, но не кричит */
 .upd {

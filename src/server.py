@@ -70,6 +70,7 @@ if nspaths:
 
 BASE = nspaths.root() if nspaths else ROOT
 WEB = nspaths.web_dir() if nspaths else ROOT / "web"
+_WEB_ROOT = WEB.resolve()
 FILES = BASE / "data" / "files"
 CERT_DIR = BASE / "data"
 CERT_FILE = CERT_DIR / "cert.pem"
@@ -93,6 +94,10 @@ SERVER_NAME = os.environ.get("NETSPEAK_NAME", "NetSpeak (локальная се
 PASSWORD = os.environ.get("NETSPEAK_PASSWORD", "")
 DEFAULT_PORT = int(os.environ.get("NETSPEAK_PORT", "8765"))
 TLS_PORT = int(os.environ.get("NETSPEAK_TLS_PORT", "8766"))
+#: Коды выхода сервера: по ним окно и сторож понимают, что случилось.
+#: EXIT_PORT_BUSY должен совпадать с serverctl.EXIT_PORT_BUSY.
+EXIT_BAD_PORT = 2
+EXIT_PORT_BUSY = 3
 # Голос идёт «каждый с каждым», поэтому 8 человек — это предел, при котором
 # разговор в одном канале ещё остаётся лёгким. Больше — уже тяжело.
 MAX_USERS = int(os.environ.get("NETSPEAK_MAX_USERS", "8"))
@@ -956,20 +961,67 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         if parsed.path == "/api/avatar":
-            old = profile.load_user().get("avatar") or ""
-            query_uid = (parse_qs(urlparse(self.path).query).get("uid") or [""])[0]
-            profile.save_user({"avatar": ""})
-            # снимаем аватар только у того, кто им владеет: иначе один
-            # человек обнулил бы картинку другого, просто нажав «убрать»
-            owner = profile.avatar_owner(old)
-            if old and (not owner or not query_uid or owner == query_uid):
-                try:
-                    profile.avatar_file(old).unlink()
-                except OSError:
-                    pass
-            self._send_json({**profile.load_user(), "avatarUrl": "", "ok": True})
+            self._delete_avatar(query_uid=(parse_qs(parsed.query).get("uid") or [""])[0][:64])
             return
         self.send_error(404)
+
+    def _delete_avatar(self, query_uid: str):
+        """Убрать аватар.
+
+        Файл profile.json и картинка общие на всех, поэтому трогаем их
+        только когда просьба от хозяина (или с самой серверной машины).
+        Иначе один человек, нажав «убрать», стирал бы картинку другого.
+        Свою запись в базе и свой файл (он назван по uid) каждый может
+        убрать сам.
+        """
+        same_machine = self._same_machine()
+        old = profile.load_user().get("avatar") or ""
+        owner = profile.avatar_owner(old) if old else ""
+
+        to_delete: set[str] = set()
+        # собственный файл человека в базе: имя выведено из uid
+        if query_uid:
+            rec = HUB.profile_by_id("", query_uid)
+            db_avatar = str(rec.get("avatar") or "")
+            if db_avatar and profile.avatar_owner(db_avatar) == query_uid:
+                to_delete.add(db_avatar)
+            for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                name = profile.avatar_name(query_uid, ext)
+                if name and profile.avatar_file(name).is_file():
+                    to_delete.add(name)
+        # файл из общего профиля: удаляем только у его хозяина;
+        # «ничьи» старые картинки — лишь с серверной машины
+        if old and ((owner and query_uid and owner == query_uid)
+                    or (not owner and same_machine)):
+            to_delete.add(old)
+        for name in to_delete:
+            try:
+                profile.avatar_file(name).unlink()
+            except OSError:
+                pass
+
+        # общий профиль правим только со своей машины и только если
+        # картинка в нём не чужая
+        if same_machine and (not owner or (query_uid and owner == query_uid)):
+            saved = profile.save_user({"avatar": ""})
+        else:
+            saved = profile.load_user()
+
+        rev = 0
+        touched = False
+        if query_uid:
+            if HUB.db is not None:
+                rev = HUB.db.bump_avatar(query_uid, "")
+            with HUB.lock:
+                members = [m for m in HUB.members.values() if m.uid == query_uid]
+                for member in members:
+                    member.avatar = ""
+                    member.avatar_rev = rev or (member.avatar_rev + 1)
+                    touched = True
+            if touched:
+                HUB.broadcast_state()
+        self._send_json({**saved, "avatarUrl": "", "avatarRev": rev,
+                         "ok": True})
 
     def _serve_avatar(self, name: str):
         path = profile.avatar_file(name)
@@ -982,18 +1034,22 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         ctype, _ = mimetypes.guess_type(str(path))
-        data = path.read_bytes()
+        size = path.stat().st_size
         self.send_response(200)
         self.send_header("Content-Type", ctype or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 64 * 1024)
+        except OSError:
+            pass
 
     def _serve_static(self, rel: str):
         path = (WEB / rel.lstrip("/")).resolve()
         try:
-            path.relative_to(WEB.resolve())
+            path.relative_to(_WEB_ROOT)
         except ValueError:
             self.send_error(403)
             return
@@ -1026,16 +1082,22 @@ class Handler(BaseHTTPRequestHandler):
         if not path.is_file():
             self.send_error(404)
             return
-        data = path.read_bytes()
+        size = path.stat().st_size
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(size))
         self.send_header(
             "Content-Disposition",
             f"attachment; filename*=UTF-8''{quote(safe_filename(filename))}",
         )
         self.end_headers()
-        self.wfile.write(data)
+        # большие файлы (до 32 МБ) отдаём порциями: read_bytes держал бы
+        # весь файл в памяти на каждое скачивание
+        try:
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 64 * 1024)
+        except OSError:
+            pass
 
     # -- маршруты ---------------------------------------------------------
     def do_GET(self):
@@ -1242,12 +1304,21 @@ class Handler(BaseHTTPRequestHandler):
 _ASSETS = ('"/styles.css"', '"/js/app.js"', '"./voice.js"')
 
 
+_WEB_VERSION = {"at": -1e9, "ver": "0"}
+_WEB_VERSION_TTL = 1.5
+
+
 def web_version() -> str:
     """Отпечаток файлов интерфейса: меняется при любой правке.
 
     Нужен, чтобы браузер гарантированно забирал свежие файлы, даже если он
-    по какой-то причине игнорирует no-store.
+    по какой-то причине игнорирует no-store. Обход всех файлов на каждый
+    запрос .html/.js — лишняя работа, поэтому запоминаем на пару секунд:
+    свежая правка всё равно подхватится почти сразу.
     """
+    now = time.monotonic()
+    if now - _WEB_VERSION["at"] < _WEB_VERSION_TTL:
+        return _WEB_VERSION["ver"]
     newest = 0
     try:
         for p in WEB.rglob("*"):
@@ -1255,7 +1326,10 @@ def web_version() -> str:
                 newest = max(newest, p.stat().st_mtime)
     except Exception:
         pass
-    return str(int(newest))
+    ver = str(int(newest))
+    _WEB_VERSION["at"] = now
+    _WEB_VERSION["ver"] = ver
+    return ver
 
 
 def add_version(data: bytes) -> bytes:
@@ -1439,12 +1513,24 @@ class RedirectHandler(Handler):
 
     tls_port = 0
 
+    def _host(self) -> str:
+        """Имя узла из заголовка Host, без порта и без скобок у IPv6."""
+        raw = self.headers.get("Host", "").strip()
+        if raw.startswith("["):
+            end = raw.find("]")
+            return (raw[1:end] if end != -1 else raw.strip("[]")).lower()
+        # у IPv6 двоеточий несколько, порт отделяет только одно
+        if raw.count(":") == 1:
+            return raw.split(":", 1)[0].strip().lower()
+        return raw.lower()
+
     def _is_local(self) -> bool:
-        host = self.headers.get("Host", "").split(":")[0].strip("[]").lower()
-        return host in ("127.0.0.1", "localhost", "::1")
+        return self._host() in ("127.0.0.1", "localhost", "::1")
 
     def _redirect(self) -> None:
-        host = self.headers.get("Host", "").split(":")[0] or "localhost"
+        host = self._host() or "localhost"
+        if ":" in host:
+            host = "[" + host + "]"
         self.send_response(301)
         self.send_header("Location", "https://" + host + ":" + str(self.tls_port) + self.path)
         # редирект нельзя кешировать: иначе браузер застрянет на старом порту
@@ -1486,6 +1572,23 @@ class RedirectHandler(Handler):
             self._redirect()
 
 
+class PortBusyError(RuntimeError):
+    """Не удалось занять порт: его уже держит другая программа."""
+
+    def __init__(self, port: int, reason: object = ""):
+        self.port = int(port)
+        self.reason = str(reason or "")
+        super().__init__(f"порт {self.port} уже занят")
+
+
+def _bind_server(port: int, handler):
+    """Поднять HTTP-сервер на порту или честно сказать, что порт занят."""
+    try:
+        return ThreadingHTTPServer(("0.0.0.0", port), handler)
+    except OSError as exc:
+        raise PortBusyError(port, exc) from exc
+
+
 def start(port: int):
     FILES.mkdir(parents=True, exist_ok=True)
     threading.Thread(target=cleanup_files, daemon=True).start()
@@ -1505,21 +1608,32 @@ def start(port: int):
     # только перенаправляет на него. Без HTTPS поднимаемся на обычном порту,
     # иначе отладка через NETSPEAK_PORT=8800 уехала бы на 8766.
     tls_port = TLS_PORT if cert else None
+    redirect = None
 
     if cert:
-        httpd = ThreadingHTTPServer(("0.0.0.0", tls_port), Handler)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(str(cert[0]), str(cert[1]))
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd = _bind_server(tls_port, Handler)
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(str(cert[0]), str(cert[1]))
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        except Exception:
+            httpd.server_close()
+            raise
 
         # обычный порт продолжает жить, чтобы старые ссылки не ломались
         RedirectHandler.tls_port = tls_port
-        redirect = ThreadingHTTPServer(("0.0.0.0", port), RedirectHandler)
+        try:
+            redirect = _bind_server(port, RedirectHandler)
+        except Exception:
+            # без редиректа сервер ещё можно было бы держать, но порт
+            # занят — сообщаем честно и освобождаем уже открытый сокет
+            httpd.server_close()
+            raise
         threading.Thread(target=redirect.serve_forever,
                          kwargs={"poll_interval": 0.5}, daemon=True).start()
     else:
-        httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        httpd = _bind_server(port, Handler)
 
     httpd.daemon_threads = True
     urls = addresses(tls_port if tls_port else port, secure=bool(cert))
@@ -1581,8 +1695,17 @@ def start(port: int):
     except KeyboardInterrupt:
         print("\n  Останавливаю NetSpeak…")
     finally:
-        httpd.shutdown()
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
         httpd.server_close()
+        if redirect is not None:
+            try:
+                redirect.shutdown()
+            except Exception:
+                pass
+            redirect.server_close()
         print("  Пока! 👋\n")
 
 
@@ -1613,6 +1736,17 @@ def main(argv: list[str] | None = None) -> int:
                 secure = int(arg)
                 break
 
+    if plain is not None and not (1 <= plain <= 65535):
+        print(f"  Неверный порт --port {plain}: нужен от 1 до 65535.")
+        return EXIT_BAD_PORT
+    if secure is not None and not (2 <= secure <= 65535):
+        # защищённому порту нужен соседний (на 1 меньше) для старых ссылок
+        print(f"  Неверный порт --tls-port {secure}: нужен от 2 до 65535.")
+        return EXIT_BAD_PORT
+    if plain is not None and secure is not None and plain == secure:
+        print(f"  Порты --port и --tls-port совпадают ({plain}): нужны два разных.")
+        return EXIT_BAD_PORT
+
     if plain:
         DEFAULT_PORT = plain
     if secure:
@@ -1621,7 +1755,19 @@ def main(argv: list[str] | None = None) -> int:
         if plain is None:
             DEFAULT_PORT = max(1, secure - 1)
     mimetypes.add_type("application/javascript", ".js")
-    start(DEFAULT_PORT)
+    try:
+        start(DEFAULT_PORT)
+    except PortBusyError as exc:
+        print(f"\n  Не удалось запустить сервер: порт {exc.port} уже занят другой программой.")
+        print("  Смените порт в окне сервера (NetSpeakServer) или закройте программу,")
+        print("  которая занимает этот порт.")
+        if exc.reason:
+            print(f"  Подробности: {exc.reason}")
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        return EXIT_PORT_BUSY
     return 0
 
 

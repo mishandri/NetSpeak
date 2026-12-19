@@ -363,11 +363,15 @@ function saveLocalProfile(uid, profile) {
 
 async function saveProfile(patch) {
   Object.assign(state.profile, patch);
-  if (state.profile.avatar && !state.profile.avatar.startsWith("/")) {
-    state.profile.avatarUrl = avatarLink(state.profile.avatar);
-  }
   // сперва у себя: чтобы профиль не мигал до ответа сервера и жил
   // именно под этим номером, а не под чужим
+  if (state.profile.avatar && !state.profile.avatar.startsWith("/")) {
+    const want = avatarLink(state.profile.avatar);
+    // не сбрасываем ?v=... у уже полученной с сервера ссылки
+    if (!state.profile.avatarUrl || !state.profile.avatarUrl.startsWith(want)) {
+      state.profile.avatarUrl = want;
+    }
+  }
   if (state.profile.name) {
     localStorage.setItem("ns.name", state.profile.name);
     saveLocalProfile(state.uid, state.profile);
@@ -478,11 +482,16 @@ async function loadInfo() {
   els.loginAddr.textContent = info.addresses[0] || location.origin;
   // список обновляется каждые 5 секунд — сохраняем то, что человек уже выбрал
   const chosen = els.loginChannel.value;
-  els.loginChannel.innerHTML = info.channels
+  const options = info.channels
     .map((c) => `<option value="${c.id}">${c.emoji} ${escapeHtml(c.name)} (${c.count})</option>`)
     .join("");
-  if (chosen && info.channels.some((c) => c.id === chosen)) {
-    els.loginChannel.value = chosen;
+  // если ничего не изменилось, не пересобираем список впустую: иначе
+  // открытый список каналов закрывался бы каждые пять секунд
+  if (els.loginChannel.innerHTML !== options) {
+    els.loginChannel.innerHTML = options;
+    if (chosen && info.channels.some((c) => c.id === chosen)) {
+      els.loginChannel.value = chosen;
+    }
   }
   els.loginPwWrap.hidden = !info.requiresPassword;
   renderSlots(info.online ?? 0, info.maxUsers ?? 8);
@@ -736,13 +745,17 @@ async function pingLoop() {
   pinging = true;
   const beat = async () => {
     const t = performance.now();
-    const res = await api("/api/send", { sid: state.sid, type: "ping", t });
-    const rtt = Math.round(performance.now() - t);
-    if (res.ok !== false) {
-      state.ping = rtt;
-      els.pingPill.textContent = `${rtt} мс`;
-      els.pingPill.classList.toggle("is-bad", rtt > 150);
-      send({ type: "update", ping: rtt });
+    try {
+      const res = await api("/api/send", { sid: state.sid, type: "ping", t });
+      const rtt = Math.round(performance.now() - t);
+      if (res.ok !== false) {
+        state.ping = rtt;
+        els.pingPill.textContent = `${rtt} мс`;
+        els.pingPill.classList.toggle("is-bad", rtt > 150);
+        send({ type: "update", ping: rtt }).catch(() => {});
+      }
+    } catch {
+      /* связи нет — переподключение уже идёт, не сыпем ошибками */
     }
   };
   beat();
@@ -1621,6 +1634,9 @@ els.avatarInput.onchange = async () => {
   } else {
     state.profile.avatarUrl = dataUrl;
   }
+  // и в своё хранилище: после перезагрузки страницы аватар не должен
+  // откатываться на прежний (или пропадать)
+  if (state.profile.name) saveLocalProfile(state.uid, state.profile);
   refreshProfileUi();
   paintMyAvatar();
   pushProfileToServer();
@@ -1634,6 +1650,9 @@ els.avatarClearBtn.onclick = async () => {
   }
   state.profile.avatar = "";
   state.profile.avatarUrl = "";
+  // без этого после перезагрузки всплыл бы старый аватар из localStorage,
+  // а файл на сервере уже удалён — картинка была бы битой
+  if (state.profile.name) saveLocalProfile(state.uid, state.profile);
   refreshProfileUi();
   paintMyAvatar();
   pushProfileToServer();

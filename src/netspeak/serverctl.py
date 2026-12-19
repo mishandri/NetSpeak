@@ -20,6 +20,11 @@ from . import APP_NAME, paths
 #: На Linux файлы собираются без расширения, поэтому и имя другое.
 SERVER_EXE = "NetSpeakServer" + (".exe" if os.name == "nt" else "")
 
+#: Код выхода сервера, когда он не смог занять нужный порт.
+#: Должен совпадать с server.EXIT_PORT_BUSY: по нему окно и сторож
+#: понимают, что дело не в случайном падении, а в занятом порте.
+EXIT_PORT_BUSY = 3
+
 
 def server_argv(port: int, plain: int | None = None) -> list[str]:
     """Команда запуска сервера.
@@ -77,16 +82,31 @@ class ServerProcess:
         # без этого вывод копится в буфере и в журнале появляется с задержкой
         env["PYTHONUNBUFFERED"] = "1"
         env.pop("NETSPEAK_NO_TLS", None)
+        # прежний файл журнала закрываем: иначе после каждого перезапуска
+        # оставался бы открытым лишний дескриптор
+        if self.log_file is not None:
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
         self.log_file = open(self.log_path, "a", encoding="utf-8",
                              errors="replace", buffering=1)
         self.log_file.write(f"\n===== запуск {time.strftime('%Y-%m-%d %H:%M:%S')} "
                             f"порт {self.port} =====\n")
-        self.proc = subprocess.Popen(
-            server_argv(self.port),
-            stdout=self.log_file, stderr=subprocess.STDOUT,
-            env=env, cwd=str(paths.root()),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            self.proc = subprocess.Popen(
+                server_argv(self.port),
+                stdout=self.log_file, stderr=subprocess.STDOUT,
+                env=env, cwd=str(paths.root()),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
+            self.log_file = None
+            raise
         self.started_at = time.strftime("%H:%M:%S")
         log_note(f"{APP_NAME}: сервер запущен, порт {self.port}, pid {self.proc.pid}")
 
@@ -99,6 +119,12 @@ class ServerProcess:
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    def exit_code(self) -> int | None:
+        """Код возврата уже завершившегося процесса (None — ещё жив или не запущен)."""
+        if self.proc is None:
+            return None
+        return self.proc.poll()
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -132,6 +158,9 @@ class ServerControl:
         with self._lock:
             if self.proc and self.proc.is_running():
                 return
+            if self.proc and self.proc.exit_code() is not None:
+                # прежний процесс уже завершился — закрываем его журнал
+                self.proc.stop()
             self.proc = ServerProcess(self.port)
             self.proc.start()
 
@@ -140,17 +169,25 @@ class ServerControl:
             if self.proc:
                 self.proc.stop()
 
+    def set_port(self, port: int) -> None:
+        """Запомнить новый порт для следующих запусков сервера."""
+        with self._lock:
+            self.port = int(port)
+
     def restart(self) -> None:
         with self._lock:
             if self.proc:
                 self.proc.stop()
             # пауза, чтобы порт успел освободиться
-            time.sleep(0.6)
+            time.sleep(0.5)
             self.proc = ServerProcess(self.port)
             self.proc.start()
 
     def is_running(self) -> bool:
         return bool(self.proc and self.proc.is_running())
+
+    def exit_code(self) -> int | None:
+        return self.proc.exit_code() if self.proc else None
 
     def started_at(self) -> str:
         return self.proc.started_at if self.proc else ""

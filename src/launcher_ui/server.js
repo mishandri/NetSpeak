@@ -12,6 +12,8 @@ const ui = {
 };
 
 let ready = false;
+// поле порта не перетираем, пока человек его правит
+let portDirty = false;
 
 function onReady() {
   if (ready) return;
@@ -39,8 +41,34 @@ function show_fatal(e) {
 
 /** Показать адрес, по которому подключаются остальные. */
 window.set_addr = function (host, port) {
+  ui.host = host;
+  ui.port = Number(port) || ui.port;
+  ui.url = "http://127.0.0.1:" + Math.max(1, ui.port - 1) + "/";
   $("addrLine").textContent =
     "Другие подключаются по адресу:  https://" + host + ":" + port;
+};
+
+/** Показать поле порта и беду с ним: занят — пишем прямо в окне. */
+window.set_port_state = function (port, busy, error) {
+  if (port) {
+    ui.port = Number(port);
+    if (!portDirty && document.activeElement !== $("portIn")) {
+      $("portIn").value = String(ui.port);
+    }
+  }
+  const box = $("portErr");
+  if (error) {
+    box.hidden = false;
+    box.textContent = error;
+  } else if (!portDirty) {
+    // пока человек правит поле, не стираем его подсказку об ошибке
+    box.hidden = true;
+    box.textContent = "";
+  }
+  if (busy && !ui.running) {
+    $("dot").className = "dot is-wait";
+    $("stateText").textContent = "Порт занят";
+  }
 };
 
 function apply_state(s) {
@@ -48,10 +76,10 @@ function apply_state(s) {
   ui.url = s.url;
   ui.host = s.host;
   ui.running = s.running;
+  portDirty = false;
   window.set_addr(s.host, s.port);
-  $("since").textContent = s.startedAt
-    ? "запущен в " + s.startedAt : "";
-  $("btnStop").disabled = !s.running;
+  window.set_state(s.running, s.startedAt ? "запущен в " + s.startedAt : "");
+  window.set_port_state(s.port, s.portBusy, s.portError);
   $("btnRestart").disabled = !s.running && !s.canStart;
   show_update(s.update);
 }
@@ -70,12 +98,13 @@ function show_update(u) {
 }
 
 window.set_state = function (running, note) {
-  ui.running = running;
+  ui.running = !!running;
   $("dot").className = "dot" + (running ? "" : " is-off");
   $("stateText").textContent = running ? "Работает" : "Остановлен";
   $("btnStop").disabled = !running;
   $("btnStop").textContent = running ? "Остановить" : "Запустить снова";
-  if (note) $("since").textContent = note;
+  $("btnRestart").disabled = false;
+  if (note !== undefined) $("since").textContent = note;
 };
 
 window.log_text = function (text) {
@@ -101,7 +130,11 @@ function poll() {
   if (!ready) return;
   api().poll().then(function (s) {
     if (!ready) return;
+    if (s.port && Number(s.port) !== ui.port) {
+      window.set_addr(ui.host, s.port);
+    }
     window.set_state(s.running, s.startedAt ? "запущен в " + s.startedAt : "");
+    window.set_port_state(s.port, s.portBusy, s.portError);
     window.log_text(s.log);
     show_update(s.update);
   }).catch(function () {
@@ -115,6 +148,41 @@ function poll() {
 $("btnBrowser").onclick = () => api().open_browser();
 $("btnStop").onclick = () => api().toggle_server();
 $("btnRestart").onclick = () => api().restart_server();
+
+$("portIn").addEventListener("input", () => { portDirty = true; });
+$("portIn").onkeydown = (e) => { if (e.key === "Enter") $("btnPort").click(); };
+
+$("btnPort").onclick = async () => {
+  const value = Number($("portIn").value);
+  const box = $("portErr");
+  if (!Number.isInteger(value) || value < 2 || value > 65535) {
+    box.hidden = false;
+    box.textContent = "Порт должен быть числом от 2 до 65535";
+    return;
+  }
+  const btn = $("btnPort");
+  const was = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Меняю…";
+  try {
+    const r = await api().set_port(value);
+    if (r && r.ok) {
+      portDirty = false;
+      $("portIn").value = String(r.port || value);
+      box.hidden = true;
+      box.textContent = "";
+    } else {
+      box.hidden = false;
+      box.textContent = (r && r.error) || "Не получилось сменить порт";
+    }
+  } catch (e) {
+    box.hidden = false;
+    box.textContent = "Не получилось сменить порт: " + e;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = was;
+  }
+};
 
 /**
  * Разрешить входящие подключения.

@@ -718,7 +718,9 @@ export class Voice {
     const buf = new Uint8Array(analyser.frequencyBinCount);
     const peerId = peer.id;
     const tick = () => {
-      if (!this.peers.has(peerId) || !this.peers.get(peerId).analyser) return;
+      // тот же участник мог переподключиться: старый цикл не должен
+      // продолжать жить рядом с новым и крутить вхолостую
+      if (this.peers.get(peerId) !== peer || !peer.analyser) return;
       analyser.getByteFrequencyData(buf);
       let sum = 0;
       for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
@@ -913,6 +915,13 @@ export class Voice {
     try {
       peer.pc.close();
     } catch (_) {}
+    // отвязанный <audio> мог бы ещё доигрывать старый поток
+    if (peer.audio) {
+      try {
+        peer.audio.pause();
+        peer.audio.srcObject = null;
+      } catch (_) {}
+    }
     this.peers.delete(peerId);
     this.onPeer(peerId, null);
   }

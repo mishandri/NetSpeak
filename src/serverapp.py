@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import threading
 import time
@@ -23,12 +24,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from netspeak import APP_NAME, __version__, device, netinfo, paths, profile
     from netspeak import firewall as nsfirewall
-    from netspeak.serverctl import ServerControl, log_note
+    from netspeak.serverctl import EXIT_PORT_BUSY, ServerControl, log_note
     from netspeak.window_keeper import WindowKeeper, window_icon
 else:
     from . import APP_NAME, __version__, device, netinfo, paths, profile
     from . import firewall as nsfirewall
-    from .serverctl import ServerControl, log_note
+    from .serverctl import EXIT_PORT_BUSY, ServerControl, log_note
     from .window_keeper import WindowKeeper, window_icon
 
 import webview
@@ -137,6 +138,59 @@ AUTOSTART_RESET = 300
 DEAD_CHECKS = 3
 
 
+def port_in_use(port: int) -> bool:
+    """Занят ли TCP-порт на этой машине.
+
+    Привязываемся без SO_REUSEADDR: с ним Windows разрешает двум программам
+    сесть на один порт, и проверка «свободен» врала бы. На Linux
+    SO_REUSEADDR, наоборот, нужен, чтобы не путать занятость с TIME_WAIT
+    недавно закрытого соединения: активного слушателя он всё равно видит.
+    """
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return True
+    if not (1 <= port <= 65535):
+        return True
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+        return False
+    except OSError:
+        return True
+
+
+def busy_target_port(port: int, ignore=()) -> int | None:
+    """Какой из портов сервера занят: основной или соседний (на 1 меньше)."""
+    skip = {int(p) for p in ignore}
+    for p in (int(port), max(1, int(port) - 1)):
+        if p in skip:
+            continue
+        if port_in_use(p):
+            return p
+    return None
+
+
+def port_busy_text(port: int, busy: int | None = None) -> str:
+    which = int(busy or port)
+    return (f"Порт {which} уже занят другой программой. "
+            f"Выберите другой порт и нажмите «Сменить порт».")
+
+
+def _exit_code(control) -> int | None:
+    """Код возврата сервера, если он уже завершился."""
+    fn = getattr(control, "exit_code", None)
+    if not callable(fn):
+        return None
+    try:
+        code = fn()
+    except Exception:
+        return None
+    return code if isinstance(code, int) else None
+
+
 def _watch_server(control: ServerControl, state: dict,
                   stop_event: threading.Event, host: str, port: int) -> None:
     """Следит за сервером и поднимает его, если тот перестал работать.
@@ -158,6 +212,7 @@ def _watch_server(control: ServerControl, state: dict,
     starts = 0          # сколько раз поднимали упавший процесс
     silent = 0          # сколько проверок подряд сервер не отвечает
     last_started = 0.0
+    gave_up = False     # сдались и ждём, пока человек включит сервер снова
 
     while not stop_event.is_set():
         if stop_event.wait(15):
@@ -165,15 +220,33 @@ def _watch_server(control: ServerControl, state: dict,
         # пользователь сам остановил — не трогаем
         if not state.get("want_server", True):
             continue
+        if gave_up:
+            # человек снова включил сервер (например, сменил порт) —
+            # считаем попытки заново
+            gave_up = False
+            starts = 0
+            silent = 0
+
+        # порт мог смениться, пока сторож спал
+        cur_port = int(getattr(control, "port", port) or port)
 
         # 1. процесса нет
         if not control.is_running():
+            if _exit_code(control) == EXIT_PORT_BUSY:
+                msg = port_busy_text(cur_port)
+                log_note(f"{APP_NAME}: {msg}")
+                state["want_server"] = False
+                state["port_busy"] = True
+                state["port_error"] = msg
+                gave_up = True
+                continue
             starts += 1
             if starts > MAX_AUTOSTART:
                 log_note(f"{APP_NAME}: сервер завершился {starts} раз подряд — "
                          f"больше не поднимаю, посмотрите logs/server.log")
                 state["want_server"] = False
-                return
+                gave_up = True
+                continue
             log_note(f"{APP_NAME}: сервер молча завершился, поднимаю заново "
                      f"(попытка {starts} из {MAX_AUTOSTART})")
             if stop_event.wait(2):
@@ -187,7 +260,7 @@ def _watch_server(control: ServerControl, state: dict,
 
         # 2. процесс есть — отвечает ли он
         try:
-            alive = server_is_up(host, port, timeout=4.0)
+            alive = server_is_up(host, cur_port, timeout=4.0)
         except Exception:
             alive = False
         if alive:
@@ -236,6 +309,7 @@ class ServerApi:
         return self.state.get("watcher")
 
     def get_state(self) -> dict:
+        self._check_failed_start()
         return {
             "host": self.control.host,
             "port": self.control.port,
@@ -243,8 +317,24 @@ class ServerApi:
             "running": self.control.is_running(),
             "canStart": True,
             "startedAt": self.control.started_at(),
+            "portBusy": bool(self.state.get("port_busy")),
+            "portError": str(self.state.get("port_error") or ""),
             "update": self._update_info(),
         }
+
+    def _check_failed_start(self) -> None:
+        """Если процесс уже упал из-за занятого порта — сказать сразу."""
+        if self.control.is_running():
+            return
+        if _exit_code(self.control) != EXIT_PORT_BUSY:
+            return
+        if self.state.get("port_busy"):
+            return
+        msg = port_busy_text(self.control.port)
+        self.state["want_server"] = False
+        self.state["port_busy"] = True
+        self.state["port_error"] = msg
+        log_note(f"{APP_NAME}: {msg}")
 
     def _update_info(self) -> dict:
         """Что с обновлением — окну показывать незачем, но полезно знать."""
@@ -264,9 +354,13 @@ class ServerApi:
         по мере работы, и при одном заполнении при открытии он оставался бы
         пустым — сервер печатает шапку уже после старта окна.
         """
+        self._check_failed_start()
         return {
             "running": self.control.is_running(),
             "startedAt": self.control.started_at(),
+            "port": self.control.port,
+            "portBusy": bool(self.state.get("port_busy")),
+            "portError": str(self.state.get("port_error") or ""),
             "log": self.control.tail(),
             "update": self._update_info(),
         }
@@ -274,14 +368,121 @@ class ServerApi:
     def open_browser(self) -> None:
         webbrowser.open(f"http://127.0.0.1:{max(1, self.control.port - 1)}/")
 
+    def _clear_port_error(self) -> None:
+        self.state["port_busy"] = False
+        self.state["port_error"] = ""
+
+    def _save_server_port(self, port: int) -> None:
+        """Запомнить порт сервера в settings/app.json.
+
+        Заодно правим lastServer, если он указывает на этот же компьютер:
+        иначе клиент на серверной машине продолжал бы ходить на старый порт.
+        """
+        app = profile.load_app()
+        patch = {"defaultPort": int(port)}
+        last = app.get("lastServer")
+        if isinstance(last, dict):
+            host = str(last.get("host") or "").strip()
+            own = (not host) or host.lower() in ("127.0.0.1", "::1", "localhost")
+            if not own:
+                try:
+                    own = host in {ip for _, ip in netinfo.local_addresses()}
+                except Exception:
+                    own = False
+            if own:
+                updated = dict(last)
+                updated["port"] = int(port)
+                patch["lastServer"] = updated
+        profile.save_app(patch)
+
+    def set_port(self, port) -> dict:
+        """Сменить порт сервера из окна: проверить, сохранить, перезапустить."""
+        current = int(self.control.port)
+        try:
+            if isinstance(port, bool):
+                raise ValueError
+            if isinstance(port, float):
+                if not port.is_integer():
+                    raise ValueError
+                port = int(port)
+            elif isinstance(port, str):
+                port = int(port.strip())
+            else:
+                port = int(port)
+        except (TypeError, ValueError):
+            return {"ok": False, "port": current,
+                    "error": "Порт должен быть числом от 2 до 65535"}
+        if not (2 <= port <= 65535):
+            return {"ok": False, "port": current,
+                    "error": "Порт должен быть числом от 2 до 65535"}
+
+        running = self.control.is_running()
+        if port == current and running:
+            self._clear_port_error()
+            self.refresh()
+            return {"ok": True, "port": current, "restarted": False}
+
+        # свой текущий порт (и соседний редирект) не считаем чужим:
+        # перед запуском на новом порту старый сервер всё равно остановится
+        ignore = (current, max(1, current - 1)) if running else ()
+        busy = busy_target_port(port, ignore=ignore)
+        if busy is not None:
+            msg = port_busy_text(port, busy)
+            log_note(f"{APP_NAME}: смена порта не удалась: {msg}")
+            self.state["port_error"] = msg
+            self.state["port_busy"] = False
+            self.refresh()
+            return {"ok": False, "error": msg, "port": current}
+
+        try:
+            self._save_server_port(port)
+        except Exception as exc:
+            msg = f"Не удалось сохранить порт в настройках: {exc}"
+            log_note(f"{APP_NAME}: {msg}")
+            self.state["port_error"] = msg
+            self.state["port_busy"] = False
+            self.refresh()
+            return {"ok": False, "error": msg, "port": current}
+
+        self.control.set_port(port)
+        self._clear_port_error()
+        self.state["want_server"] = True
+        try:
+            if running:
+                self.control.restart()
+            else:
+                self.control.start()
+        except Exception as exc:
+            msg = f"Не удалось запустить сервер на порту {port}: {exc}"
+            log_note(f"{APP_NAME}: {msg}")
+            self.state["want_server"] = False
+            self.state["port_error"] = msg
+            self.refresh()
+            return {"ok": False, "error": msg, "port": port}
+
+        log_note(f"{APP_NAME}: порт сервера изменён на {port}"
+                 + ("" if running else " (сервер запущен)"))
+        self.refresh()
+        return {"ok": True, "port": port, "restarted": running}
+
     def toggle_server(self) -> None:
         if self.control.is_running():
             self.control.stop()
             # пометка для сторожа: сервер остановили руками, поднимать не надо
             self.state["want_server"] = False
+            self._clear_port_error()
         else:
-            self.control.start()
+            self._clear_port_error()
             self.state["want_server"] = True
+            try:
+                self.control.start()
+            except Exception as exc:
+                msg = f"Не удалось запустить сервер: {exc}"
+                log_note(f"{APP_NAME}: {msg}")
+                self.state["want_server"] = False
+                self.state["port_error"] = msg
+                self.refresh()
+                return
         log_note(f"{APP_NAME}: сервер {'остановлен' if not self.control.is_running() else 'запущен'}")
         self.refresh()
 
@@ -292,8 +493,17 @@ class ServerApi:
             return
         # сеть за это время могла смениться — прежние адреса больше не годятся
         netinfo.reset_cache()
+        self._clear_port_error()
         self.state["want_server"] = True
-        self.control.restart()
+        try:
+            self.control.restart()
+        except Exception as exc:
+            msg = f"Не удалось перезапустить сервер: {exc}"
+            log_note(f"{APP_NAME}: {msg}")
+            self.state["want_server"] = False
+            self.state["port_error"] = msg
+            self.refresh()
+            return
         log_note(f"{APP_NAME}: сервер перезапущен")
         self.refresh()
 
@@ -369,6 +579,10 @@ class ServerApi:
         running = self.control.is_running()
         push_to_page(win, "set_state", running,
                      f"запущен в {self.control.started_at()}" if running else "")
+        push_to_page(win, "set_addr", self.control.host, self.control.port)
+        push_to_page(win, "set_port_state", self.control.port,
+                     bool(self.state.get("port_busy")),
+                     str(self.state.get("port_error") or ""))
         push_to_page(win, "log_text", self.control.tail())
 
 
@@ -396,14 +610,27 @@ def run_server_app() -> int:
 
     # Если на порту уже кто-то отвечает — не лезем второй раз
     state = {"window": None, "watcher": watcher, "update_exit": False,
-             "stop": threading.Event()}
-    if server_is_up(host, port):
-        log_note(f"{APP_NAME}: на {host}:{port} уже отвечает сервер")
-        # чужой сервер: наш поднимать нельзя, порт занят
-        state["want_server"] = False
+             "stop": threading.Event(), "want_server": False,
+             "port_busy": False, "port_error": ""}
+    busy = busy_target_port(port)
+    if busy is not None:
+        if busy == port and server_is_up(host, port):
+            log_note(f"{APP_NAME}: на {host}:{port} уже отвечает сервер")
+            msg = (f"Порт {port} уже занят другим сервером NetSpeak. "
+                   f"Остановите его или выберите другой порт.")
+        else:
+            msg = port_busy_text(port, busy)
+            log_note(f"{APP_NAME}: {msg}")
+        state["port_busy"] = True
+        state["port_error"] = msg
     else:
-        control.start()
-        state["want_server"] = True
+        try:
+            control.start()
+            state["want_server"] = True
+        except Exception as exc:
+            msg = f"Не удалось запустить сервер: {exc}"
+            log_note(f"{APP_NAME}: {msg}")
+            state["port_error"] = msg
 
     api = ServerApi(control, state)
 
@@ -432,7 +659,6 @@ def run_server_app() -> int:
                      daemon=True).start()
 
     # Сторож: если сервер умер или перестал отвечать — поднимаем заново.
-    api = ServerApi(control, state)
     # про брандмауэр — сразу, до всякой диагностики: если входящие закрыты,
     # это главная причина «звука нет», и лучше сказать об этом на старте
     threading.Thread(target=lambda: (api.note_firewall()), daemon=True).start()
